@@ -34,6 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <iosfwd>
 #include <string>
 #include <vector>
 #include "basalt/exports/basalt_sdkExport.h"
@@ -47,11 +48,14 @@ struct VioConfig {
   BASALT_SDK_EXPORT VioConfig();
   BASALT_SDK_EXPORT void load(const std::string& filename);
   void save(const std::string& filename);
+  BASALT_SDK_EXPORT void load(std::istream& is);  // cereal JSON, as the file versions
+  BASALT_SDK_EXPORT void save(std::ostream& os);
 
   std::string optical_flow_type;
   int optical_flow_detection_grid_size;
   int optical_flow_detection_num_points_cell;
   int optical_flow_detection_min_threshold;
+  int optical_flow_detection_retry_frames;  // R: a searched grid cell waits (R+1)/2 .. (R+1)/2+R-1 frames (staggered)
   int optical_flow_detection_max_threshold;
   bool optical_flow_detection_nonoverlap;
   float optical_flow_max_recovered_dist2;
@@ -103,9 +107,23 @@ struct VioConfig {
   double vio_init_bg_weight;
 
   bool vio_marg_lost_landmarks;
+  bool vio_online_cam_pitch;         // estimate online a rotation of all cameras about the IMU origin, axis cam0 x
+  double vio_online_cam_pitch_gain;  // fraction of the Newton step taken per update
+  double vio_online_cam_pitch_prior; // pull toward the calibrated pitch, relative to the vision curvature; tune on data
+  bool vio_online_td;           // estimate the camera-IMU time offset td (frame true time = stamp + td) in the window
+  double vio_td_prior_std_ms;   // prior on td around 0
   bool vio_fix_long_term_keyframes;
   double vio_kf_marg_feature_ratio;
   KeyframeMargCriteria vio_kf_marg_criteria;  // Keyframe removal criteria
+
+  // Zero-velocity update: while the IMU and the optical flow say the device is still, constrain consecutive states
+  // to zero relative motion and zero velocity.
+  bool vio_zupt_enable;
+  double vio_zupt_window_s;     // IMU window the stillness test looks at
+  double vio_zupt_noise_mult;   // still if gyro and accel scatter < mult * discrete-time noise std (calib)
+  double vio_zupt_max_flow_px;  // and median feature motion between frames below this
+
+  int num_threads;  // TBB threads for the optical flow and the estimator each (0 = process default)
 
   double mapper_obs_std_dev;
   double mapper_obs_huber_thresh;

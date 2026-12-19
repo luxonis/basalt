@@ -66,6 +66,14 @@ struct Landmark {
   // Observations
   TimeCamId host_kf_id;
   ObsMap obs;
+  ObsMap obs_vel;  // image velocity per observation (px/ms), set by vio_online_td before each optimization
+
+  // observation moved to the state's time when the frame was taken at stamp + td_ms
+  Vec2 obsAt(const TimeCamId& tcid, Scalar td_ms) const {
+    if (td_ms == 0) return obs.at(tcid);
+    auto it = obs_vel.find(tcid);
+    return it == obs_vel.end() ? obs.at(tcid) : Vec2(obs.at(tcid) - td_ms * it->second);
+  }
 
   LandmarkId id;
 

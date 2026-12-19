@@ -34,6 +34,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <deque>
+
 #include <thread>
 
 #include <basalt/imu/preintegration.h>
@@ -71,6 +73,8 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   using BundleAdjustmentBase<Scalar>::computeError;
   using BundleAdjustmentBase<Scalar>::get_current_points;
   using BundleAdjustmentBase<Scalar>::computeDelta;
+  using BundleAdjustmentBase<Scalar>::td_size;
+  using BundleAdjustmentBase<Scalar>::td_ms;
   using BundleAdjustmentBase<Scalar>::computeProjections;
   using BundleAdjustmentBase<Scalar>::triangulate;
   using BundleAdjustmentBase<Scalar>::backup;
@@ -126,6 +130,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   bool marginalize(const std::map<int64_t, int>& num_points_connected,
                    const std::unordered_set<KeypointId>& lost_landmaks);
   bool optimize();
+  void updateCamPitch();
+  void addTdToMargPrior();
+  void updateTdVelocities();
 
   bool show_uimat(UIMAT m) const;
 
@@ -210,13 +217,28 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   bool take_kf;
   int frames_after_kf;
   size_t frame_count = 0;
+  Vec3 last_gyro = Vec3::Zero();                                       // newest calibrated gyro sample (vio_online_td)
+  Eigen::aligned_map<int64_t, Eigen::Matrix<Scalar, 6, 1>> td_twist;  // body [v; w] at each frame (vio_online_td)
   std::set<int64_t> kf_ids;
   std::set<int64_t> ltkfs;  // Long term keyframes
-  bool take_ltkf;           // Whether the next keyframe should be made into ltkfs
+  bool take_ltkf = false;         // Whether the next keyframe should be made into ltkfs
   Eigen::aligned_map<int64_t, size_t> frame_idx;
 
   int64_t last_state_t_ns;
+
+  Scalar cam_pitch = 0;                    // vio_online_cam_pitch estimate (rad), applied to calib.T_i_c
+  Eigen::aligned_vector<SE3> T_i_c_calib;  // extrinsics as calibrated (cam_pitch = 0)
   Eigen::aligned_map<int64_t, IntegratedImuMeasurement<Scalar>> imu_meas;
+
+  // Zero-velocity update (config.vio_zupt_enable)
+  struct ImuSample {
+    int64_t t_ns;
+    Vec3 gyro, accel;
+  };
+  std::deque<ImuSample> zupt_window;  // calibrated samples of the last vio_zupt_window_s
+  std::set<int64_t> still_intervals;  // start times of imu_meas intervals detected as still
+  bool isStill(const OpticalFlowResult& prev, const OpticalFlowResult& curr) const;
+  ImuLinData<Scalar> imuLinData() const;
 
   const Vec3 g;
 

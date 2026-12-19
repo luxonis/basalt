@@ -6,6 +6,28 @@
 
 namespace basalt {
 
+// Zero-velocity update weights (rot, pos, vel): 1000x tighter than one interval of IMU noise. A still device has
+// exactly zero relative motion, so IMU errors (bias, gravity magnitude) must go into the biases instead of creeping the
+// pose (100x left 1 mm/min).
+template <class Scalar>
+Eigen::Matrix<Scalar, 3, 1> stillWeights(Scalar dt, const ImuLinData<Scalar>& ild) {
+  constexpr Scalar kStillWeight = 1000;
+  const Scalar w_rot = kStillWeight / (ild.still_gyro_noise * std::sqrt(dt));
+  const Scalar w_vel = kStillWeight / (ild.still_accel_noise * std::sqrt(dt));
+  return {w_rot, w_vel / dt, w_vel};
+}
+
+// Whitened zero-velocity residual: R_i^T R_j = I, p_j = p_i, v_j = 0
+template <class Scalar>
+Eigen::Matrix<Scalar, 9, 1> stillResidual(const PoseVelBiasState<Scalar>& si, const PoseVelBiasState<Scalar>& sj,
+                                          Scalar dt, const ImuLinData<Scalar>& ild) {
+  const Eigen::Matrix<Scalar, 3, 1> w = stillWeights(dt, ild);
+  Eigen::Matrix<Scalar, 9, 1> res;
+  res << w[0] * (si.T_w_i.so3().inverse() * sj.T_w_i.so3()).log(),
+      w[1] * (sj.T_w_i.translation() - si.T_w_i.translation()), w[2] * sj.vel_w_i;
+  return res;
+}
+
 template <class Scalar_>
 class ImuBlock {
  public:
@@ -18,9 +40,13 @@ class ImuBlock {
 
   ImuBlock(const IntegratedImuMeasurement<Scalar>* meas, const ImuLinData<Scalar>* imu_lin_data, const AbsOrderMap& aom)
       : imu_meas(meas), imu_lin_data(imu_lin_data), aom(aom) {
-    Jp.resize(POSE_VEL_BIAS_SIZE, 2 * POSE_VEL_BIAS_SIZE);
-    r.resize(POSE_VEL_BIAS_SIZE);
+    still = imu_lin_data->still_intervals && imu_lin_data->still_intervals->count(meas->get_start_t_ns());
+    const int rows = POSE_VEL_BIAS_SIZE + (still ? STILL_ROWS : 0);
+    Jp.resize(rows, 2 * POSE_VEL_BIAS_SIZE);
+    r.resize(rows);
   }
+
+  size_t numRows() const { return Jp.rows(); }
 
   Scalar linearizeImu(const Eigen::aligned_map<int64_t, PoseVelBiasStateWithLin<Scalar>>& frame_states) {
     Jp.setZero();
@@ -82,7 +108,28 @@ class ImuBlock {
 
     Scalar ba_error = Scalar(0.5) * (accel_bias_weight_dt.asDiagonal() * res_ba).squaredNorm();
 
-    return imu_error + bg_error + ba_error;
+    Scalar still_error = 0;
+    if (still) {
+      // Jacobian at the linearization point (FEJ, as the IMU factor above); positions and velocities enter linearly
+      const auto& li = start_state.getStateLin();
+      const auto& lj = end_state.getStateLin();
+      const Vec3 w = stillWeights(dt, *imu_lin_data);
+      // left increments R' = exp(d) R: d log(R_i^T R_j) / d d_j = Jr^-1 R_j^T, and the negative for d_i
+      const Eigen::Matrix<Scalar, 3, 3> J_rot =
+          w[0] * Sophus::rightJacobianInvSO3((li.T_w_i.so3().inverse() * lj.T_w_i.so3()).log()) *
+          lj.T_w_i.so3().inverse().matrix();
+      const int row = POSE_VEL_BIAS_SIZE;
+      Jp.template block<3, 3>(row, start_idx + 3) = -J_rot;
+      Jp.template block<3, 3>(row, end_idx + 3) = J_rot;
+      Jp.template block<3, 3>(row + 3, start_idx).diagonal().setConstant(-w[1]);
+      Jp.template block<3, 3>(row + 3, end_idx).diagonal().setConstant(w[1]);
+      Jp.template block<3, 3>(row + 6, end_idx + 6).diagonal().setConstant(w[2]);
+      r.template segment<STILL_ROWS>(row) =
+          stillResidual(start_state.getState(), end_state.getState(), dt, *imu_lin_data);
+      still_error = Scalar(0.5) * r.template segment<STILL_ROWS>(row).squaredNorm();
+    }
+
+    return imu_error + bg_error + ba_error + still_error;
   }
 
   void add_dense_Q2Jp_Q2r(MatX& Q2Jp, VecX& Q2r, size_t row_start_idx) const {
@@ -92,13 +139,9 @@ class ImuBlock {
     const size_t start_idx = aom.abs_order_map.at(start_t).first;
     const size_t end_idx = aom.abs_order_map.at(end_t).first;
 
-    Q2Jp.template block<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>(row_start_idx, start_idx) +=
-        Jp.template topLeftCorner<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>();
-
-    Q2Jp.template block<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>(row_start_idx, end_idx) +=
-        Jp.template topRightCorner<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>();
-
-    Q2r.template segment<POSE_VEL_BIAS_SIZE>(row_start_idx) += r;
+    Q2Jp.block(row_start_idx, start_idx, Jp.rows(), POSE_VEL_BIAS_SIZE) += Jp.leftCols(POSE_VEL_BIAS_SIZE);
+    Q2Jp.block(row_start_idx, end_idx, Jp.rows(), POSE_VEL_BIAS_SIZE) += Jp.rightCols(POSE_VEL_BIAS_SIZE);
+    Q2r.segment(row_start_idx, Jp.rows()) += r;
   }
 
   void add_dense_H_b(DenseAccumulator<Scalar>& accum) const {
@@ -135,11 +178,8 @@ class ImuBlock {
     const size_t start_idx = aom.abs_order_map.at(start_t).first;
     const size_t end_idx = aom.abs_order_map.at(end_t).first;
 
-    Jp.template topLeftCorner<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>() *=
-        jacobian_scaling.template segment<POSE_VEL_BIAS_SIZE>(start_idx).asDiagonal();
-
-    Jp.template topRightCorner<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>() *=
-        jacobian_scaling.template segment<POSE_VEL_BIAS_SIZE>(end_idx).asDiagonal();
+    Jp.leftCols(POSE_VEL_BIAS_SIZE) *= jacobian_scaling.template segment<POSE_VEL_BIAS_SIZE>(start_idx).asDiagonal();
+    Jp.rightCols(POSE_VEL_BIAS_SIZE) *= jacobian_scaling.template segment<POSE_VEL_BIAS_SIZE>(end_idx).asDiagonal();
   }
 
   void addJp_diag2(VecX& res) const {
@@ -149,11 +189,8 @@ class ImuBlock {
     const size_t start_idx = aom.abs_order_map.at(start_t).first;
     const size_t end_idx = aom.abs_order_map.at(end_t).first;
 
-    res.template segment<POSE_VEL_BIAS_SIZE>(start_idx) +=
-        Jp.template topLeftCorner<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>().colwise().squaredNorm();
-
-    res.template segment<POSE_VEL_BIAS_SIZE>(end_idx) +=
-        Jp.template topRightCorner<POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE>().colwise().squaredNorm();
+    res.template segment<POSE_VEL_BIAS_SIZE>(start_idx) += Jp.leftCols(POSE_VEL_BIAS_SIZE).colwise().squaredNorm();
+    res.template segment<POSE_VEL_BIAS_SIZE>(end_idx) += Jp.rightCols(POSE_VEL_BIAS_SIZE).colwise().squaredNorm();
   }
 
   void backSubstitute(const VecX& pose_inc, Scalar& l_diff) {
@@ -183,6 +220,8 @@ class ImuBlock {
   }
 
  protected:
+  static constexpr int STILL_ROWS = 9;
+  bool still = false;
   std::array<FrameId, 2> frame_ids;
   MatX Jp;
   VecX r;

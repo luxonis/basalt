@@ -66,6 +66,7 @@ LinearizationAbsQR<Scalar, POSE_SIZE>::LinearizationAbsQR(
       pose_damping_diagonal_sqrt(0) {
   UNUSED(last_state_to_marg);
 
+  BASALT_ASSERT((options.lb_options.td_ms != nullptr) == (estimator->td_size == 1));  // td is variable 0 of aom
   BASALT_ASSERT_STREAM(options.lb_options.huber_parameter == estimator->huber_thresh,
                        "Huber threshold should be set to the same value");
 
@@ -488,7 +489,7 @@ void LinearizationAbsQR<Scalar, POSE_SIZE>::get_dense_Q2Jp_Q2r(MatX& Q2Jp, VecX&
   // Space for IMU data if present
   size_t imu_start_idx = total_size;
   if (imu_lin_data) {
-    total_size += imu_lin_data->imu_meas.size() * POSE_VEL_BIAS_SIZE;
+    for (const auto& imu_block : imu_blocks) total_size += imu_block->numRows();
   }
 
   // Space for damping if present
@@ -520,7 +521,7 @@ void LinearizationAbsQR<Scalar, POSE_SIZE>::get_dense_Q2Jp_Q2r(MatX& Q2Jp, VecX&
     size_t start_idx = imu_start_idx;
     for (const auto& imu_block : imu_blocks) {
       imu_block->add_dense_Q2Jp_Q2r(Q2Jp, Q2r, start_idx);
-      start_idx += POSE_VEL_BIAS_SIZE;
+      start_idx += imu_block->numRows();
     }
   }
 
@@ -571,6 +572,8 @@ void LinearizationAbsQR<Scalar, POSE_SIZE>::get_dense_H_b(MatX& H, VecX& b) cons
   // go over all host frames
   tbb::blocked_range<size_t> range(0, landmark_block_idx.size());
   tbb::parallel_reduce(range, r);
+  // Landmark blocks fill only the upper triangle.
+  r.H_.template triangularView<Eigen::StrictlyLower>() = r.H_.transpose();
 
   // Add imu
   add_dense_H_b_imu(r.H_, r.b_);

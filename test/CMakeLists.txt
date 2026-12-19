@@ -17,6 +17,9 @@ target_link_libraries(test_nfr gtest gtest_main basalt_internal)
 add_executable(test_qr src/test_qr.cpp)
 target_link_libraries(test_qr gtest gtest_main basalt_internal)
 
+add_executable(test_td src/test_td.cpp)
+target_link_libraries(test_td basalt_internal)
+
 add_executable(test_linearization src/test_linearization.cpp)
 target_link_libraries(test_linearization gtest gtest_main basalt_internal)
 

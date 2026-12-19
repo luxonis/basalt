@@ -432,7 +432,7 @@ bool SqrtKeypointVoEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& opt
       float default_depth = config.optical_flow_matching_default_depth;
       double avg_depth = valid ? num_features / avg_invdepth : default_depth;
 
-      opt_flow_depth_guess_queue->push(avg_depth);
+      opt_flow_depth_guess_queue->push({last_state_t_ns, avg_depth});
     }
     #ifdef VIT_INTERFACE_IMPLEMENTATION
     if (features_cap) {

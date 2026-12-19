@@ -40,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <utility>
 
 #include <Eigen/Geometry>
+#include <tbb/task_arena.h>
 
 #include <basalt/utils/vio_config.h>
 
@@ -128,7 +129,7 @@ class OpticalFlowBase {
   OpticalFlowBase(const VioConfig& conf) : config(conf) {
     input_img_queue = std::make_shared<tbb::concurrent_bounded_queue<OpticalFlowInput::Ptr>>();
     input_imu_queue = std::make_shared<tbb::concurrent_bounded_queue<ImuData<double>::Ptr>>();
-    input_depth_queue = std::make_shared<tbb::concurrent_queue<double>>();
+    input_depth_queue = std::make_shared<tbb::concurrent_queue<std::pair<int64_t, double>>>();
     input_state_queue = std::make_shared<tbb::concurrent_queue<PoseVelBiasState<double>::Ptr>>();
     input_lm_bundle_queue = std::make_shared<tbb::concurrent_queue<LandmarkBundle::Ptr>>();
     output_queue = std::make_shared<tbb::concurrent_bounded_queue<OpticalFlowResult::Ptr>>();
@@ -151,9 +152,19 @@ class OpticalFlowBase {
 
   virtual void processingLoop() = 0;
 
-  void start() { 
-    processing_thread = std::make_unique<std::thread>(&OpticalFlowBase::processingLoop, this);
-    }
+  void start() {
+    processing_thread = std::make_unique<std::thread>([this] {
+      if (config.num_threads <= 0) return processingLoop();
+      tbb::task_arena arena(config.num_threads);
+      arena.execute([this] { processingLoop(); });
+    });
+  }
+
+  //! Pop depth guesses and keep the last one; the stamp is the frame the estimator computed it on.
+  void popLatestDepthGuess() {
+    std::pair<int64_t, double> g;
+    while (input_depth_queue->try_pop(g)) depth_guess = g.second;
+  }
 
   virtual inline void drain_input_queues() {
     while (!input_img_queue->empty()) {
@@ -165,7 +176,7 @@ class OpticalFlowBase {
       input_imu_queue->pop(_);
     }
     while (!input_depth_queue->empty()) {
-      double _;
+      std::pair<int64_t, double> _;
       input_depth_queue->try_pop(_);
     }
     while (!input_state_queue->empty()) {
@@ -176,7 +187,7 @@ class OpticalFlowBase {
 
   std::shared_ptr<tbb::concurrent_bounded_queue<OpticalFlowInput::Ptr>> input_img_queue;
   std::shared_ptr<tbb::concurrent_bounded_queue<ImuData<double>::Ptr>> input_imu_queue;
-  std::shared_ptr<tbb::concurrent_queue<double>> input_depth_queue;
+  std::shared_ptr<tbb::concurrent_queue<std::pair<int64_t, double>>> input_depth_queue;
   std::shared_ptr<tbb::concurrent_queue<PoseVelBiasState<double>::Ptr>> input_state_queue;
   std::shared_ptr<tbb::concurrent_queue<LandmarkBundle::Ptr>> input_lm_bundle_queue;
   std::shared_ptr<tbb::concurrent_bounded_queue<OpticalFlowResult::Ptr>> output_queue;

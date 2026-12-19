@@ -51,6 +51,7 @@ VioConfig::VioConfig() {
   optical_flow_detection_grid_size = 50;
   optical_flow_detection_num_points_cell = 1;
   optical_flow_detection_min_threshold = 5;
+  optical_flow_detection_retry_frames = 1;
   optical_flow_detection_max_threshold = 40;
   optical_flow_detection_nonoverlap = true;
   optical_flow_max_recovered_dist2 = 0.04f;
@@ -103,10 +104,22 @@ VioConfig::VioConfig() {
   vio_init_bg_weight = 1e2;
 
   vio_marg_lost_landmarks = false;
+  vio_online_cam_pitch = false;
+  vio_online_cam_pitch_gain = 0.5;
+  vio_online_cam_pitch_prior = 0.01;
+  vio_online_td = false;
+  vio_td_prior_std_ms = 5;
   vio_fix_long_term_keyframes = false;
 
   vio_kf_marg_feature_ratio = 0.1;
   vio_kf_marg_criteria = KeyframeMargCriteria::KF_MARG_DEFAULT;
+
+  vio_zupt_enable = false;
+  vio_zupt_window_s = 0.5;
+  vio_zupt_noise_mult = 3.0;
+  vio_zupt_max_flow_px = 0.5;  // still scenes measure 0.05-0.15 px, more under lighting changes
+
+  num_threads = 0;
 
   mapper_obs_std_dev = 0.25;
   mapper_obs_huber_thresh = 1.5;
@@ -130,22 +143,22 @@ VioConfig::VioConfig() {
 
 void VioConfig::save(const std::string& filename) {
   std::ofstream os(filename);
+  save(os);
+}
 
-  {
-    cereal::JSONOutputArchive archive(os);
-    archive(*this);
-  }
-  os.close();
+void VioConfig::save(std::ostream& os) {
+  cereal::JSONOutputArchive archive(os);
+  archive(*this);
 }
 
 void VioConfig::load(const std::string& filename) {
   std::ifstream is(filename);
+  load(is);
+}
 
-  {
-    cereal::JSONInputArchive archive(is);
-    archive(*this);
-  }
-  is.close();
+void VioConfig::load(std::istream& is) {
+  cereal::JSONInputArchive archive(is);
+  archive(*this);
 }
 }  // namespace basalt
 
@@ -272,6 +285,25 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.vio_fix_long_term_keyframes));
   ar(CEREAL_NVP(config.vio_kf_marg_feature_ratio));
   ar(CEREAL_NVP(config.vio_kf_marg_criteria));
+
+  // Newer keys are optional so existing config files keep loading.
+  auto optional = [&](auto&& nvp) {
+    try {
+      ar(nvp);
+    } catch (const cereal::Exception&) {
+    }
+  };
+  optional(CEREAL_NVP(config.vio_zupt_enable));
+  optional(CEREAL_NVP(config.vio_zupt_window_s));
+  optional(CEREAL_NVP(config.vio_zupt_noise_mult));
+  optional(CEREAL_NVP(config.vio_zupt_max_flow_px));
+  optional(CEREAL_NVP(config.optical_flow_detection_retry_frames));
+  optional(CEREAL_NVP(config.num_threads));
+  optional(CEREAL_NVP(config.vio_online_cam_pitch));
+  optional(CEREAL_NVP(config.vio_online_cam_pitch_gain));
+  optional(CEREAL_NVP(config.vio_online_cam_pitch_prior));
+  optional(CEREAL_NVP(config.vio_online_td));
+  optional(CEREAL_NVP(config.vio_td_prior_std_ms));
 
   ar(CEREAL_NVP(config.mapper_obs_std_dev));
   ar(CEREAL_NVP(config.mapper_obs_huber_thresh));

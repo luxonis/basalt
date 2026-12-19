@@ -123,7 +123,7 @@ class PatchOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
       }
       img->addTime("frames_received");
 
-      while (input_depth_queue->try_pop(depth_guess)) continue;
+      this->popLatestDepthGuess();
       if (show_gui) img->depth_guess = depth_guess;
 
       if (!input_state_queue->empty()) {
