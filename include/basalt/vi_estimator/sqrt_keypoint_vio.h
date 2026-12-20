@@ -34,6 +34,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
 
+#include <optional>
+
 #include <deque>
 
 #include <thread>
@@ -99,7 +101,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
   void initialize(int64_t t_ns, const Sophus::SE3d& T_w_i, const Eigen::Vector3d& vel_w_i, const Eigen::Vector3d& bg,
                   const Eigen::Vector3d& ba) override;
 
-  void scheduleResetState() override;
+  void scheduleResetState(bool keep_motion = false) override;
   bool resetState(typename IntegratedImuMeasurement<Scalar>::Ptr& meas, OpticalFlowResult::Ptr& curr_frame,
                   OpticalFlowResult::Ptr& prev_frame);
 
@@ -263,7 +265,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
 
   bool initialized;
   bool opt_started;
-  bool schedule_reset;
+  std::atomic<bool> schedule_reset;  // set by the caller thread, after reset_keep_motion
+  std::atomic<bool> reset_keep_motion{false};
+  std::optional<PoseVelBiasState<Scalar>> warm_start;  // set by a keep_motion reset, used by the next initialization
 
   VioConfig config;
 

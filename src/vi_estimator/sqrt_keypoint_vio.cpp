@@ -181,7 +181,8 @@ void SqrtKeypointVioEstimator<Scalar>::addTdToMargPrior() {
 }
 
 template <class Scalar>
-void SqrtKeypointVioEstimator<Scalar>::scheduleResetState() {
+void SqrtKeypointVioEstimator<Scalar>::scheduleResetState(bool keep_motion) {
+  reset_keep_motion = keep_motion;
   schedule_reset = true;
 }
 
@@ -203,6 +204,9 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
   data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
   data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
 
+  warm_start.reset();
+  if (reset_keep_motion.exchange(false) && initialized && frame_states.count(last_state_t_ns))
+    warm_start = frame_states.at(last_state_t_ns).getState();
   initialized = false;
   last_processed_t_ns = 0;
   // drain_input_queues();
@@ -346,14 +350,22 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
 
         Vec3 vel_w_i_init;
         vel_w_i_init.setZero();
+        Vec3 bg_init = bg;
 
         T_w_i_init.translation().setZero();
         T_w_i_init.setQuaternion(Eigen::Quaternion<Scalar>::FromTwoVectors(data->accel, Vec3::UnitZ()));
+        if (warm_start) {  // continue from the last state, moved at its velocity to this frame
+          T_w_i_init = warm_start->T_w_i;
+          T_w_i_init.translation() += warm_start->vel_w_i * Scalar((curr_frame->t_ns - warm_start->t_ns) * 1e-9);
+          vel_w_i_init = warm_start->vel_w_i;
+          bg_init = warm_start->bias_gyro;
+          warm_start.reset();
+        }
 
         last_state_t_ns = curr_frame->t_ns;
-        imu_meas[last_state_t_ns] = IntegratedImuMeasurement<Scalar>(last_state_t_ns, bg, ba);
+        imu_meas[last_state_t_ns] = IntegratedImuMeasurement<Scalar>(last_state_t_ns, bg_init, ba);
         frame_states[last_state_t_ns] =
-            PoseVelBiasStateWithLin<Scalar>(last_state_t_ns, T_w_i_init, vel_w_i_init, bg, ba, true);
+            PoseVelBiasStateWithLin<Scalar>(last_state_t_ns, T_w_i_init, vel_w_i_init, bg_init, ba, true);
         frame_idx[last_state_t_ns] = frame_count++;
 
         marg_data.order.abs_order_map[last_state_t_ns] = std::make_pair(int(td_size), POSE_VEL_BIAS_SIZE);

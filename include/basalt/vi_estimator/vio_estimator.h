@@ -140,7 +140,8 @@ class VioEstimatorBase {
     }
   }
 
-  virtual void scheduleResetState(){};
+  // keep_motion: restart from the current pose, velocity and gyro bias (accel bias, landmarks and prior are dropped)
+  virtual void scheduleResetState(bool /*keep_motion*/ = false){};
   virtual void takeLongTermKeyframe(){};
 
   virtual inline void debug_finalize() {}
