@@ -167,9 +167,16 @@ void detectKeypointsWithCells(const basalt::Image<const uint16_t>& img_raw, Keyp
       int points_added = 0;
       int threshold = max_threshold;
 
+      // FAST once at the lowest threshold this loop can reach; each pass keeps the points scoring above its threshold.
+      int lowest = threshold;
+      while (lowest / 2 >= min_threshold) lowest /= 2;
+      std::vector<cv::KeyPoint> low;
+      cv::FAST(subImg, low, lowest);
+
       while (points_added < num_points_cell && threshold >= min_threshold) {
         std::vector<cv::KeyPoint> points;
-        cv::FAST(subImg, points, threshold);
+        for (const auto& kp : low)
+          if (kp.response >= threshold) points.push_back(kp);
 
         std::sort(points.begin(), points.end(),
                   [](const cv::KeyPoint& a, const cv::KeyPoint& b) -> bool { return a.response > b.response; });

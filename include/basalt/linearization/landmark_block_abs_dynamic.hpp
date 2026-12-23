@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -78,6 +79,15 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
       res_idx_by_abs_pose_[it->first.second.frame_id].insert(i);  // target
     }
 
+    // Column blocks of the poses this landmark touches, ascending. The QR in performQR mixes rows, never columns,
+    // so all other pose columns stay zero.
+    pose_cols.clear();
+    for (const auto& [frame_id, unused] : res_idx_by_abs_pose_) {
+      auto it = aom.abs_order_map.find(frame_id);
+      if (it != aom.abs_order_map.end()) pose_cols.push_back(it->second.first);
+    }
+    std::sort(pose_cols.begin(), pose_cols.end());
+
     // number of pose-jacobian columns is determined by oam
     padding_idx = aom_->total_size;
 
@@ -122,9 +132,11 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     Scalar error_sum = 0;
 
     size_t i = 0;
-    for (const auto& [tcid_t, obs] : lm_ptr->obs) {
+    const Scalar td_ms = options_->td_ms ? *options_->td_ms : Scalar(0);
+    for (const auto& [tcid_t, _] : lm_ptr->obs) {
+      const Vec2 obs = lm_ptr->obsAt(tcid_t, td_ms);
       std::visit(
-          [&, obs = obs](const auto& cam) {
+          [&](const auto& cam) {
             // TODO: The pose_lin_vec[i] == nullptr is intended to deal with
             // dropped measurements during marginalization. However, dropped
             // measurements should only occur for the remaining frames, not for
@@ -168,6 +180,11 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
                 d_res_d_xi *= sqrt_weight;
                 storage.template block<2, 6>(obs_idx, abs_h_idx) += d_res_d_xi * pose_lin_vec[i]->d_rel_d_h;
                 storage.template block<2, 6>(obs_idx, abs_t_idx) += d_res_d_xi * pose_lin_vec[i]->d_rel_d_t;
+                // r = pi(...) - (obs - td * v): d r / d td = v (td is variable 0)
+                if (options_->td_ms) {
+                  const auto v = lm_ptr->obs_vel.find(tcid_t);
+                  if (v != lm_ptr->obs_vel.end()) storage.template block<2, 1>(obs_idx, 0) = sqrt_weight * v->second;
+                }
               }
             }
 
@@ -477,12 +494,27 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
     BASALT_LOG_FATAL("not implemented");
   }
 
+  // Block-sparse: only the pose blocks of pose_cols.
   void add_dense_H_b(MatX& H, VecX& b) const override {
     const auto r = storage.col(res_idx).tail(num_rows - 3);
     const auto J = storage.block(3, 0, num_rows - 3, padding_idx);
 
-    H.noalias() += J.transpose() * J;
-    b.noalias() += J.transpose() * r;
+    if (options_->td_ms) {  // td column 0 (width 1) ahead of every pose block: row 0 of the upper triangle
+      const auto Jtd = J.col(0);
+      b(0) += Jtd.dot(r);
+      H(0, 0) += Jtd.squaredNorm();
+      for (const size_t c : pose_cols)
+        H.template block<1, POSE_SIZE>(0, c).noalias() += Jtd.transpose() * J.template middleCols<POSE_SIZE>(c);
+    }
+
+    for (size_t i = 0; i < pose_cols.size(); i++) {
+      const auto Ji = J.template middleCols<POSE_SIZE>(pose_cols[i]);
+      b.template segment<POSE_SIZE>(pose_cols[i]).noalias() += Ji.transpose() * r;
+      for (size_t j = i; j < pose_cols.size(); j++) {
+        H.template block<POSE_SIZE, POSE_SIZE>(pose_cols[i], pose_cols[j]).noalias() +=
+            Ji.transpose() * J.template middleCols<POSE_SIZE>(pose_cols[j]);
+      }
+    }
   }
 
   void add_dense_H_b_rel(MatX& H_rel, VecX& b_rel, const std::map<TimeCamId, size_t>& rel_order) const override {
@@ -517,6 +549,8 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
 
   Vec3 Jl_col_scale = Vec3::Ones();
   std::vector<Eigen::JacobiRotation<Scalar>> damping_rotations;
+
+  std::vector<size_t> pose_cols;  // first column of each pose block with non-zero Jacobians, ascending
 
   std::vector<const RelPoseLin<Scalar>*> pose_lin_vec;
   std::vector<const std::pair<TimeCamId, TimeCamId>*> pose_tcid_vec;

@@ -307,6 +307,11 @@ struct ImuLinData {
   const Eigen::Matrix<Scalar, 3, 1>& accel_bias_weight_sqrt;
 
   std::map<int64_t, const IntegratedImuMeasurement<Scalar>*> imu_meas;
+
+  // Zero-velocity update: start times of IMU intervals with no motion, and the continuous-time noise densities that
+  // weight the zero-motion residuals (gyro rad/s/sqrt(Hz), accel m/s^2/sqrt(Hz)).
+  const std::set<int64_t>* still_intervals = nullptr;
+  Scalar still_gyro_noise = 0, still_accel_noise = 0;
 };
 
 template <class Scalar_>

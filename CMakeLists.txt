@@ -263,7 +263,7 @@ if(BASALT_INSTANTIATIONS_FLOAT)
 endif()
 
 # setup combined compiler flags
-set(CMAKE_CXX_FLAGS "${BASALT_CXX_FLAGS}${BASALT_PASSED_CXX_FLAGS}")
+set(CMAKE_CXX_FLAGS "${BASALT_CXX_FLAGS} ${BASALT_PASSED_CXX_FLAGS}")  # space: passed flags would fuse with -DEIGEN_DONT_PARALLELIZE
 
 
 # NOTE: not specifying version, since 2, 3 or 4 is fine

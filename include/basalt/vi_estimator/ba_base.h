@@ -119,12 +119,14 @@ class BundleAdjustmentBase {
     for (auto& kv : frame_states) kv.second.backup();
     for (auto& kv : frame_poses) kv.second.backup();
     lmdb.backup();
+    td_ms_backup = td_ms;
   }
 
   inline void restore() {
     for (auto& kv : frame_states) kv.second.restore();
     for (auto& kv : frame_poses) kv.second.restore();
     lmdb.restore();
+    td_ms = td_ms_backup;
   }
 
   // protected:
@@ -149,6 +151,11 @@ class BundleAdjustmentBase {
 
   Scalar obs_std_dev;
   Scalar huber_thresh;
+
+  // Online camera-IMU time offset (frame true time = stamp + td_ms). With td_size == 1 it is variable 0 of every
+  // order map, ahead of the frames, and stays in the marginalization prior (linear in td: lin point 0, delta = td_ms).
+  size_t td_size = 0;
+  Scalar td_ms = 0, td_ms_backup = 0;
 
   basalt::Calibration<Scalar> calib;
 };

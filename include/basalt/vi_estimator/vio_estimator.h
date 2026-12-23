@@ -92,7 +92,7 @@ class VioEstimatorBase {
     vision_data_queue = std::make_shared<tbb::concurrent_bounded_queue<OpticalFlowResult::Ptr>>();
     imu_data_queue = std::make_shared<tbb::concurrent_bounded_queue<ImuData<double>::Ptr>>();
     out_state_queue = std::make_shared<tbb::concurrent_bounded_queue<PoseVelBiasState<double>::Ptr>>();
-    opt_flow_depth_guess_queue = std::make_shared<tbb::concurrent_queue<double>>();
+    opt_flow_depth_guess_queue = std::make_shared<tbb::concurrent_queue<std::pair<int64_t, double>>>();
     opt_flow_state_queue = std::make_shared<tbb::concurrent_queue<PoseVelBiasState<double>::Ptr>>();
     opt_flow_lm_bundle_queue = std::make_shared<tbb::concurrent_queue<LandmarkBundle::Ptr>>();
     vision_data_queue->set_capacity(10);
@@ -103,6 +103,7 @@ class VioEstimatorBase {
 
   std::atomic<int64_t> last_processed_t_ns;
   std::atomic<bool> finished;
+  std::atomic<double> time_offset_ms{0};  // vio_online_td estimate: frame true time = stamp + this (IMU clock)
 
   VioVisualizationData::Ptr visual_data;
 
@@ -113,7 +114,7 @@ class VioEstimatorBase {
   std::shared_ptr<tbb::concurrent_bounded_queue<MargData::Ptr>> out_marg_queue;
   std::shared_ptr<tbb::concurrent_bounded_queue<VioVisualizationData::Ptr>> out_vis_queue;
 
-  std::shared_ptr<tbb::concurrent_queue<double>> opt_flow_depth_guess_queue;
+  std::shared_ptr<tbb::concurrent_queue<std::pair<int64_t, double>>> opt_flow_depth_guess_queue;
   std::shared_ptr<tbb::concurrent_queue<PoseVelBiasState<double>::Ptr>> opt_flow_state_queue ;
   std::shared_ptr<tbb::concurrent_queue<LandmarkBundle::Ptr>> opt_flow_lm_bundle_queue;
   std::shared_ptr<tbb::concurrent_queue<Masks>> opt_flow_masks_queue;
@@ -139,7 +140,8 @@ class VioEstimatorBase {
     }
   }
 
-  virtual void scheduleResetState(){};
+  // keep_motion: restart from the current pose, velocity and gyro bias (accel bias, landmarks and prior are dropped)
+  virtual void scheduleResetState(bool /*keep_motion*/ = false){};
   virtual void takeLongTermKeyframe(){};
 
   virtual inline void debug_finalize() {}

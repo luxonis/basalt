@@ -45,6 +45,9 @@ class LandmarkBlock {
     // ceres uses 1.0 / (1.0 + sqrt(SquaredColumnNorm))
     // we use 1.0 / (eps + sqrt(SquaredColumnNorm))
     Scalar jacobi_scaling_eps = 1e-6;
+
+    // online time offset (ms): column 0 of the pose Jacobians, observations shifted by -td * velocity; null = off
+    const Scalar* td_ms = nullptr;
   };
 
   enum State { Uninitialized = 0, Allocated, NumericalFailure, Linearized, Marginalized };
@@ -108,6 +111,7 @@ class LandmarkBlock {
 
   virtual void add_dense_H_b(DenseAccumulator<Scalar>& accum) const = 0;
 
+  // Adds only the upper triangle of H; the caller mirrors it once.
   virtual void add_dense_H_b(MatX& H, VecX& b) const = 0;
 
   virtual void add_dense_H_b_rel(MatX& H_rel, VecX& b_rel, const std::map<TimeCamId, size_t>& rel_order) const = 0;

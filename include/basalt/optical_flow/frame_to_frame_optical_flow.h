@@ -66,6 +66,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
   using Vector3d = Eigen::Matrix<double, 3, 1>;
 
   using typename OpticalFlowTyped<Scalar, Pattern>::PatchT;
+  using PatchCache = tbb::concurrent_unordered_map<KeypointId, Eigen::aligned_vector<PatchT>, std::hash<KeypointId>>;
   using typename OpticalFlowTyped<Scalar, Pattern>::Vector2;
   using typename OpticalFlowTyped<Scalar, Pattern>::Matrix2;
   using typename OpticalFlowTyped<Scalar, Pattern>::Vector3;
@@ -116,7 +117,13 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
     if (config.optical_flow_recall_enable) patches.reserve(3000);
     cells.resize(getNumCams());
     recalls.resize(getNumCams());
-    for (size_t i = 0; i < getNumCams(); i++) cells.at(i).setZero(h / c + 1, w / c + 1);
+    retry_at.resize(getNumCams());
+    seeds.resize(getNumCams());
+    for (size_t i = 0; i < getNumCams(); i++) {
+      cells.at(i).setZero(h / c + 1, w / c + 1);
+      retry_at.at(i).setZero(h / c + 1, w / c + 1);
+      seeds.at(i).setConstant(h / c + 1, w / c + 1, -1);
+    }
   }
 
   // Delete copy constructor and copy assignment operator
@@ -148,10 +155,18 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
       }
       img->addTime("frames_received");
 
-      while (input_depth_queue->try_pop(depth_guess)) continue;
+      takeDepthGuess(img->t_ns);
       if (show_gui) img->depth_guess = depth_guess;
-
       while (input_lm_bundle_queue->try_pop(latest_lm_bundle)) continue;
+      // Keep patches only for landmarks the estimator still has (recall targets) or that are still tracked.
+      if (latest_lm_bundle && transforms && !patches.empty()) {
+        std::unordered_set<KeypointId> keep(latest_lm_bundle->lmids.begin(), latest_lm_bundle->lmids.end());
+        for (auto it = patches.begin(); it != patches.end();) {
+          bool tracked = false;
+          for (const auto& kps : transforms->keypoints) tracked |= kps.count(it->first) > 0;
+          it = keep.count(it->first) || tracked ? std::next(it) : patches.erase(it);
+        }
+      }
 
       if (!input_state_queue->empty()) {
         while (input_state_queue->try_pop(latest_state)) continue;  // Flush
@@ -235,6 +250,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
 
       pyramid.reset(new std::vector<ManagedImagePyr<uint16_t>>);
       pyramid->resize(num_cams);
+      patch_cache.resize(num_cams);
 
       tbb::parallel_for(tbb::blocked_range<size_t>(0, num_cams), [&](const tbb::blocked_range<size_t>& r) {
         for (size_t i = r.begin(); i != r.end(); ++i) {
@@ -274,10 +290,13 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
         SE3 T_c1 = T_i1 * calib.T_i_c[i];
         SE3 T_c2 = T_i2 * calib.T_i_c[i];
         SE3 T_c1_c2 = T_c1.inverse() * T_c2;
+        PatchCache new_patches;
         trackPoints(old_pyramid->at(i), pyramid->at(i),  //
                     transforms->keypoints[i], new_transforms->keypoints[i],
                     new_transforms->tracking_guesses[i],  //
-                    new_img_vec->masks.at(i), new_img_vec->masks.at(i), T_c1_c2, i, i);
+                    new_img_vec->masks.at(i), new_img_vec->masks.at(i), T_c1_c2, i, i, depth_guess, &patch_cache.at(i),
+                    &new_patches);
+        patch_cache.at(i).swap(new_patches);
       }
 
       transforms = new_transforms;
@@ -298,9 +317,37 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
     frame_counter++;
   }
 
+  //! Use the estimator's depth guess from exactly two frames back, so the result does not depend on thread timing.
+  //! Waits for it (bounded: the estimator may have dropped that frame, e.g. on reset).
+  void takeDepthGuess(int64_t frame_t_ns) {
+    // Only when the estimator sees every frame (it answers each one); otherwise fall back to the latest guess.
+    if (config.optical_flow_matching_guess_type != MatchingGuessType::REPROJ_AVG_DEPTH ||
+        config.optical_flow_skip_frames != 1 || config.vio_enforce_realtime)
+      return this->popLatestDepthGuess();
+    recent_frames.push_back(frame_t_ns);
+    if (recent_frames.size() < 3) return;
+    const int64_t target = recent_frames.front();
+    recent_frames.pop_front();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (pending_guesses.empty() || pending_guesses.back().first < target) {
+      std::pair<int64_t, double> g;
+      if (input_depth_queue->try_pop(g))
+        pending_guesses.push_back(g);
+      else if (std::chrono::steady_clock::now() > deadline)
+        break;
+      else
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    while (!pending_guesses.empty() && pending_guesses.front().first <= target) {
+      depth_guess = pending_guesses.front().second;
+      pending_guesses.pop_front();
+    }
+  }
+
   void trackPoints(const ManagedImagePyr<uint16_t>& pyr_1, const ManagedImagePyr<uint16_t>& pyr_2,  //
                    const Keypoints& keypoint_map_1, Keypoints& keypoint_map_2, Keypoints& guesses,  //
-                   const Masks& masks1, const Masks& masks2, const SE3& T_c1_c2, size_t cam1, size_t cam2) const {
+                   const Masks& masks1, const Masks& masks2, const SE3& T_c1_c2, size_t cam1, size_t cam2,
+                   double depth, const PatchCache* old_patches = nullptr, PatchCache* new_patches = nullptr) const {
     size_t num_points = keypoint_map_1.size();
 
     std::vector<KeypointId> ids;
@@ -321,7 +368,6 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
     MatchingGuessType guess_type = config.optical_flow_matching_guess_type;
     bool match_guess_uses_depth = guess_type != MatchingGuessType::SAME_PIXEL;
     const bool use_depth = tracking || (matching && match_guess_uses_depth);
-    const double depth = depth_guess;
 
     auto compute_func = [&](const tbb::blocked_range<size_t>& range) {
       for (size_t r = range.begin(); r != range.end(); ++r) {
@@ -355,7 +401,15 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
         valid = t2(0) >= 0 && t2(1) >= 0 && t2(0) < w && t2(1) < h;
         if (!valid) continue;
 
-        valid = trackPoint(pyr_1, pyr_2, transform_1, transform_2);
+        // Reused only when built at exactly this position (same image), so the result is bit-identical.
+        const Eigen::aligned_vector<PatchT>* patches_1 = nullptr;
+        if (old_patches) {
+          auto it = old_patches->find(id);
+          if (it != old_patches->end() && it->second[0].pos == t1) patches_1 = &it->second;
+        }
+        Eigen::aligned_vector<PatchT> fresh;
+        if (!patches_1) patches_1 = &(fresh = buildPatches(pyr_1, t1));
+        valid = trackPoint(*patches_1, pyr_2, transform_1, transform_2);
         if (!valid) continue;
 
         if (masks2.inBounds(t2.x(), t2.y())) continue;
@@ -365,13 +419,15 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
 
         t1_recovered += off;
 
-        valid = trackPoint(pyr_2, pyr_1, transform_2, transform_1_recovered);
+        Eigen::aligned_vector<PatchT> patches_2 = buildPatches(pyr_2, transform_2.translation());
+        valid = trackPoint(patches_2, pyr_1, transform_2, transform_1_recovered);
         if (!valid) continue;
 
         Scalar dist2 = (t1 - t1_recovered).squaredNorm();
 
         if (dist2 < config.optical_flow_max_recovered_dist2) {
           result[id] = transform_2;
+          if (new_patches) new_patches->emplace(id, std::move(patches_2));
         }
       }
     };
@@ -385,7 +441,16 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
     guesses.insert(guesses_tbb.begin(), guesses_tbb.end());
   }
 
-  inline bool trackPoint(const ManagedImagePyr<uint16_t>& old_pyr, const ManagedImagePyr<uint16_t>& pyr,
+  //! Patches of one point at every pyramid level, index = level.
+  Eigen::aligned_vector<PatchT> buildPatches(const ManagedImagePyr<uint16_t>& pyr, const Vector2& pos) const {
+    Eigen::aligned_vector<PatchT> patches;
+    patches.reserve(config.optical_flow_levels + 1);
+    for (int level = 0; level <= config.optical_flow_levels; level++)
+      patches.emplace_back(pyr.lvl(level), pos / Scalar(1 << level));
+    return patches;
+  }
+
+  inline bool trackPoint(const Eigen::aligned_vector<PatchT>& old_patches, const ManagedImagePyr<uint16_t>& pyr,
                          const Eigen::AffineCompact2f& old_transform, Eigen::AffineCompact2f& transform) const {
     bool patch_valid = true;
 
@@ -396,7 +461,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
 
       transform.translation() /= scale;
 
-      PatchT p(old_pyr.lvl(level), old_transform.translation() / scale);
+      const PatchT& p = old_patches[level];
 
       patch_valid &= p.valid;
       if (patch_valid) {
@@ -551,7 +616,9 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
       if (config.optical_flow_recall_num_points_cell)
         if (getCellCount(proj_pos, cam_id) >= config.optical_flow_detection_num_points_cell) continue;
 
-      Eigen::aligned_vector<PatchT>& lm_patch = patches.at(lm_id);
+      auto patch_it = patches.find(lm_id);
+      if (patch_it == patches.end()) continue;  // landmark not detected by this tracker (no stored patch)
+      Eigen::aligned_vector<PatchT>& lm_patch = patch_it->second;
       Eigen::AffineCompact2f curr_pose = proj_pose;
       bool valid = trackPointFromPyrPatch(pyramid->at(cam_id), lm_patch, curr_pose);
       if (!valid) continue;
@@ -587,10 +654,27 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
 
   Keypoints addPointsForCamera(size_t cam_id) {
     KeypointsData kd;  // Detected new points
-    detectKeypointsWithCells(pyramid->at(cam_id).lvl(0), kd, cells.at(cam_id), config.optical_flow_detection_grid_size,
+    // A searched cell waits out its cooldown (retry_at), unless the point it gave is still tracked
+    // (it moved away): in flat cells FAST finds noise corners that die within a frame or two.
+    Eigen::MatrixXi& retry = retry_at.at(cam_id);
+    Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic>& seed = seeds.at(cam_id);
+    Eigen::MatrixXi busy = cells.at(cam_id);
+    for (Eigen::Index i = 0; i < busy.size(); i++)
+      if (retry(i) > int(frame_counter) && !(seed(i) >= 0 && transforms->keypoints.at(cam_id).count(seed(i)))) busy(i)++;
+    detectKeypointsWithCells(pyramid->at(cam_id).lvl(0), kd, busy, config.optical_flow_detection_grid_size,
                              config.optical_flow_detection_num_points_cell, config.optical_flow_detection_min_threshold,
                              config.optical_flow_detection_max_threshold, config.optical_flow_image_safe_radius,
                              transforms->input_images->masks.at(cam_id));
+
+    // Cooldowns are staggered over [(R+1)/2, (R+1)/2 + R) by cell index, so cells searched on the same frame don't
+    // all come due on one later frame (that frame's detection burst was the latency p99).
+    const int R = config.optical_flow_detection_retry_frames;
+    for (Eigen::Index i = 0; i < busy.size(); i++) {
+      if (busy(i) > 0) continue;
+      // 7919 is prime, so the phases spread for any R below it.
+      retry(i) = frame_counter + (R > 0 ? (R + 1) / 2 + (i * 7919 + frame_counter) % R : 0);
+      seed(i) = -1;
+    }
 
     Keypoints new_kpts;
     for (size_t i = 0; i < kd.corners.size(); i++) {  // Set new points as keypoints
@@ -612,6 +696,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
       transform.translation() = corner.cast<Scalar>();
 
       addKeypoint(cam_id, last_keypoint_id, transform, response);
+      seed(int((corner.y() - y_start) / c), int((corner.x() - x_start) / c)) = last_keypoint_id;
       new_kpts[last_keypoint_id] = transform;
 
       last_keypoint_id++;
@@ -659,7 +744,26 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
       auto& pyri = pyramid->at(i);
       Keypoints kpts;
       SE3 T_c0_ci = calib.T_i_c[0].inverse() * calib.T_i_c[i];
-      trackPoints(pyr0, pyri, kpts0, kpts, mgs, ms0, ms, T_c0_ci, 0, i);
+      trackPoints(pyr0, pyri, kpts0, kpts, mgs, ms0, ms, T_c0_ci, 0, i, depth_guess);
+      // Close range: a point the depth guess did not match may be much nearer (disparity beyond the pyramid's reach),
+      // so retry only the unmatched points at closer depths, one per ~30 px of disparity, down to 0.1 m.
+      const bool uses_depth = config.optical_flow_matching_guess_type != MatchingGuessType::SAME_PIXEL;
+      Vector2 center(w / 2, h / 2), center_i;
+      Scalar unused_z;
+      calib.projectBetweenCams(center, Scalar(1), center_i, unused_z, T_c0_ci, 0, i);
+      const double disparity_per_inv = std::max<double>((center_i - center).norm(), 1.0);  // px per 1/m
+      const double inv_depth_step = 30.0 / disparity_per_inv, max_inv = std::min(10.0, w / disparity_per_inv);
+      // Only worth it when most points failed to match (scene nearer than the guess); costs ~30% front-end time otherwise.
+      const bool close_scene = uses_depth && 2 * kpts.size() < kpts0.size();
+      for (double inv = 1 / depth_guess + inv_depth_step; close_scene && inv <= max_inv; inv += inv_depth_step) {
+        const double d = 1 / inv;
+        Keypoints rest, more, unused_guesses;
+        for (const auto& [id, kp] : kpts0)
+          if (!kpts.count(id)) rest.emplace(id, kp);
+        if (rest.empty()) break;
+        trackPoints(pyr0, pyri, rest, more, unused_guesses, ms0, ms, T_c0_ci, 0, i, d);
+        kpts.insert(more.begin(), more.end());
+      }
       addKeypoints(i, kpts);
 
       // Update masks and detect features on area not overlapping with cam0
@@ -754,18 +858,20 @@ class FrameToFrameOpticalFlow : public OpticalFlowTyped<Scalar, Pattern> {
     int y = (pos.y() - y_start) / c;
     cells.at(cam_id)(y, x)--;
     transforms->keypoints.at(cam_id).erase(kpid);
-    // Also remove patches associated with the removed keypoint
-    auto it = patches.find(kpid);
-    if (it != patches.end()) {
-        patches.erase(it);
-    }
   }
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
  private:
   Eigen::aligned_unordered_map<KeypointId, Eigen::aligned_vector<PatchT>> patches;
   Eigen::aligned_vector<Eigen::MatrixXi> cells;  // Number of features in each gridcell
+  Eigen::aligned_vector<Eigen::MatrixXi> retry_at;  // Frame from which a searched gridcell is searched again
+  Eigen::aligned_vector<Eigen::Matrix<int64_t, Eigen::Dynamic, Eigen::Dynamic>> seeds;  // Last point detected per cell, -1 if none
   std::vector<Keypoints> recalls;
+  // Per camera: the patches of each tracked point in the current frame, built by the backward check of trackPoints.
+  // The next frame's forward tracking starts from the same image and position, so it reuses them.
+  std::vector<PatchCache> patch_cache;
+  std::deque<int64_t> recent_frames;                       // stamps of the last frames, for takeDepthGuess
+  std::deque<std::pair<int64_t, double>> pending_guesses;  // depth guesses newer than the one in use
   const Vector3d accel_cov;
   const Vector3d gyro_cov;
   const size_t c, w, h, x_start, x_stop, y_start, y_stop;  // Grid properties

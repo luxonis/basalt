@@ -92,7 +92,7 @@ void BundleAdjustmentBase<Scalar>::optimize_single_frame_pose(
               TimeCamId tcid_t(state_t.getT_ns(), cam_id);
 
               const Landmark<Scalar>& kpt_pos = lmdb.getLandmark(lm_id);
-              const Vec2& kpt_obs = kpt_pos.obs.at(tcid_t);
+              const Vec2 kpt_obs = kpt_pos.obsAt(tcid_t, td_ms);
               const AbsLinData& ald = abs_lin_data.at(std::make_pair(kpt_pos.host_kf_id, tcid_t));
 
               Vec2 res;
@@ -165,7 +165,7 @@ void BundleAdjustmentBase<Scalar_>::computeError(Scalar& error,
             [&](const auto& cam) {
               for (LandmarkId kpt_id : obs_kv.second) {
                 const Landmark<Scalar>& kpt_pos = lmdb.getLandmark(kpt_id);
-                const Vec2& kpt_obs = kpt_pos.obs.at(tcid_t);
+                const Vec2 kpt_obs = kpt_pos.obsAt(tcid_t, td_ms);
 
                 Vec2 res;
 
@@ -295,6 +295,7 @@ template <class Scalar_>
 void BundleAdjustmentBase<Scalar_>::computeDelta(const AbsOrderMap& marg_order, VecX& delta) const {
   size_t marg_size = marg_order.total_size;
   delta.setZero(marg_size);
+  if (td_size) delta(0) = td_ms;
   for (const auto& kv : marg_order.abs_order_map) {
     if (kv.second.second == POSE_SIZE) {
       BASALT_ASSERT(frame_poses.at(kv.first).isLinearized());

@@ -39,12 +39,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <basalt/optical_flow/optical_flow.h>
 #include <basalt/optimization/accumulator.h>
 #include <basalt/utils/assert.h>
+#include <basalt/utils/ba_utils.h>
 #include <basalt/utils/system_utils.h>
 #include <basalt/vi_estimator/sc_ba_base.h>
 #include <basalt/utils/cast_utils.hpp>
 #include <basalt/utils/format.hpp>
 #include <basalt/utils/time_utils.hpp>
 
+#include <basalt/linearization/imu_block.hpp>
 #include <basalt/linearization/linearization_base.hpp>
 
 #include <fmt/format.h>
@@ -52,10 +54,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
+#include <tbb/task_arena.h>
 
 #include <chrono>
 
 namespace basalt {
+
+constexpr double max_td_ms = 30;  // vio_online_td: |td| clamp
 
 template <class Scalar_>
 SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(const Eigen::Vector3d& g_,
@@ -74,6 +79,11 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(const Eigen::Vector3
   obs_std_dev = Scalar(config.vio_obs_std_dev);
   huber_thresh = Scalar(config.vio_obs_huber_thresh);
   calib = calib_.cast<Scalar>();
+  T_i_c_calib = calib.T_i_c;
+  td_size = config.vio_online_td ? 1 : 0;
+  BASALT_ASSERT_MSG(!td_size || config.vio_linearization_type == LinearizationType::ABS_QR,
+                    "vio_online_td needs vio_linearization_type ABS_QR");
+  BASALT_ASSERT_MSG(!td_size || config.vio_td_prior_std_ms > 0, "vio_td_prior_std_ms must be > 0");
 
   // Setup marginalization
   marg_data.is_sqrt = config.vio_sqrt_marg;
@@ -104,6 +114,7 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(const Eigen::Vector3
     marg_data.H.diagonal().template segment<3>(9).array() = Scalar(config.vio_init_ba_weight);
     marg_data.H.diagonal().template segment<3>(12).array() = Scalar(config.vio_init_bg_weight);
   }
+  addTdToMargPrior();
 
   gyro_bias_sqrt_weight = calib.gyro_bias_std.array().inverse();
   accel_bias_sqrt_weight = calib.accel_bias_std.array().inverse();
@@ -117,8 +128,61 @@ SqrtKeypointVioEstimator<Scalar_>::SqrtKeypointVioEstimator(const Eigen::Vector3
   imu_data_queue->set_capacity(300);
 }
 
+// vio_online_td: image velocity (px/ms) of every observation, predicted from the frame's IMU state (body velocity and
+// gyro rate) and the current landmark estimate, as in OpenVINS. Image differences would lag at the newest frame or share
+// the observation's own noise, and both bias td.
 template <class Scalar>
-void SqrtKeypointVioEstimator<Scalar>::scheduleResetState() {
+void SqrtKeypointVioEstimator<Scalar>::updateTdVelocities() {
+  for (const auto& [t, s] : frame_states)
+    td_twist.at(t).template head<3>() = s.getState().T_w_i.so3().inverse() * s.getState().vel_w_i;
+  int64_t oldest = frame_states.begin()->first;
+  if (!frame_poses.empty()) oldest = std::min(oldest, frame_poses.begin()->first);
+  td_twist.erase(td_twist.begin(), td_twist.lower_bound(oldest));
+
+  for (const auto& [lm_id, _] : lmdb.getLandmarks()) {
+    Landmark<Scalar>& lm = lmdb.getLandmark(lm_id);
+    lm.obs_vel.clear();
+    const SE3 T_w_i_h = getPoseStateWithLin(lm.host_kf_id.frame_id).getPose();
+    for (const auto& [tcid, obs] : lm.obs) {
+      const SE3 T_w_i_t = getPoseStateWithLin(tcid.frame_id).getPose();
+      const SE3& T_i_c = calib.T_i_c[tcid.cam_id];
+      const auto& tw = td_twist.at(tcid.frame_id);
+      Eigen::Matrix<Scalar, 6, 1> xi_c;  // camera twist in the camera frame
+      xi_c << T_i_c.so3().inverse() * (tw.template head<3>() + tw.template tail<3>().cross(T_i_c.translation())),
+          T_i_c.so3().inverse() * tw.template tail<3>();
+      const SE3 T_t_h = computeRelPose(T_w_i_h, calib.T_i_c[lm.host_kf_id.cam_id], T_w_i_t, T_i_c);
+      std::visit(
+          [&](const auto& cam) {
+            Vec2 res;
+            Eigen::Matrix<Scalar, 2, POSE_SIZE> d_res_d_xi;  // w.r.t. a left increment of T_t_h, which is -xi_c * dt
+            if (linearizePoint(obs, lm, T_t_h.matrix(), cam, res, &d_res_d_xi))
+              lm.obs_vel[tcid] = Scalar(-1e-3) * d_res_d_xi * xi_c;
+          },
+          calib.intrinsics[tcid.cam_id].variant);
+    }
+  }
+}
+
+// Prepends td (variable 0) to the initial marginalization prior: N(0, vio_td_prior_std_ms).
+template <class Scalar>
+void SqrtKeypointVioEstimator<Scalar>::addTdToMargPrior() {
+  if (!td_size) return;
+  for (MargLinData<Scalar>* m : {&marg_data, &nullspace_marg_data}) {
+    const Eigen::Index n = m->H.cols();
+    MatX H = MatX::Zero(n + 1, n + 1);
+    H.bottomRightCorner(n, n) = m->H;
+    VecX b = VecX::Zero(n + 1);
+    b.tail(n) = m->b;
+    m->H = H;
+    m->b = b;
+  }
+  const Scalar w = Scalar(1) / Scalar(config.vio_td_prior_std_ms);
+  marg_data.H(0, 0) = marg_data.is_sqrt ? w : w * w;
+}
+
+template <class Scalar>
+void SqrtKeypointVioEstimator<Scalar>::scheduleResetState(bool keep_motion) {
+  reset_keep_motion = keep_motion;
   schedule_reset = true;
 }
 
@@ -140,6 +204,9 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
   data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
   data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
 
+  warm_start.reset();
+  if (reset_keep_motion.exchange(false) && initialized && frame_states.count(last_state_t_ns))
+    warm_start = frame_states.at(last_state_t_ns).getState();
   initialized = false;
   last_processed_t_ns = 0;
   // drain_input_queues();
@@ -154,6 +221,8 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
   kf_ids.clear();
   ltkfs.clear();
   imu_meas.clear();
+  zupt_window.clear();
+  still_intervals.clear();
   prev_opt_flow_res.clear();
   num_points_kf.clear();
 
@@ -192,6 +261,7 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
     marg_data.H.diagonal().template segment<3>(9).array() = Scalar(config.vio_init_ba_weight);
     marg_data.H.diagonal().template segment<3>(12).array() = Scalar(config.vio_init_bg_weight);
   }
+  addTdToMargPrior();
 
   opt_started = false;
   schedule_reset = false;
@@ -211,8 +281,8 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(int64_t t_ns, const Sophus::S
                                                        ba.cast<Scalar>(), true);
   frame_idx[t_ns] = frame_count++;
 
-  marg_data.order.abs_order_map[t_ns] = std::make_pair(0, POSE_VEL_BIAS_SIZE);
-  marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
+  marg_data.order.abs_order_map[t_ns] = std::make_pair(int(td_size), POSE_VEL_BIAS_SIZE);
+  marg_data.order.total_size = td_size + POSE_VEL_BIAS_SIZE;
   marg_data.order.items = 1;
 
   nullspace_marg_data.order = marg_data.order;
@@ -276,21 +346,30 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
           data->gyro = calib.calib_gyro_bias.getCalibrated(data->gyro);
           // std::cout << "Skipping IMU data.." << std::endl;
         }
+        if (data) last_gyro = data->gyro.template cast<Scalar>();
 
         Vec3 vel_w_i_init;
         vel_w_i_init.setZero();
+        Vec3 bg_init = bg;
 
         T_w_i_init.translation().setZero();
         T_w_i_init.setQuaternion(Eigen::Quaternion<Scalar>::FromTwoVectors(data->accel, Vec3::UnitZ()));
+        if (warm_start) {  // continue from the last state, moved at its velocity to this frame
+          T_w_i_init = warm_start->T_w_i;
+          T_w_i_init.translation() += warm_start->vel_w_i * Scalar((curr_frame->t_ns - warm_start->t_ns) * 1e-9);
+          vel_w_i_init = warm_start->vel_w_i;
+          bg_init = warm_start->bias_gyro;
+          warm_start.reset();
+        }
 
         last_state_t_ns = curr_frame->t_ns;
-        imu_meas[last_state_t_ns] = IntegratedImuMeasurement<Scalar>(last_state_t_ns, bg, ba);
+        imu_meas[last_state_t_ns] = IntegratedImuMeasurement<Scalar>(last_state_t_ns, bg_init, ba);
         frame_states[last_state_t_ns] =
-            PoseVelBiasStateWithLin<Scalar>(last_state_t_ns, T_w_i_init, vel_w_i_init, bg, ba, true);
+            PoseVelBiasStateWithLin<Scalar>(last_state_t_ns, T_w_i_init, vel_w_i_init, bg_init, ba, true);
         frame_idx[last_state_t_ns] = frame_count++;
 
-        marg_data.order.abs_order_map[last_state_t_ns] = std::make_pair(0, POSE_VEL_BIAS_SIZE);
-        marg_data.order.total_size = POSE_VEL_BIAS_SIZE;
+        marg_data.order.abs_order_map[last_state_t_ns] = std::make_pair(int(td_size), POSE_VEL_BIAS_SIZE);
+        marg_data.order.total_size = td_size + POSE_VEL_BIAS_SIZE;
         marg_data.order.items = 1;
 
         if (config.vio_debug || config.vio_extended_logging) {
@@ -324,6 +403,12 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
 
         while (data->t_ns <= curr_frame->t_ns) {
           meas->integrate(*data, accel_cov, gyro_cov);
+          last_gyro = data->gyro.template cast<Scalar>();
+          if (config.vio_zupt_enable) {
+            zupt_window.push_back({data->t_ns, data->gyro, data->accel});
+            while (data->t_ns - zupt_window.front().t_ns > int64_t(config.vio_zupt_window_s * 1e9))
+              zupt_window.pop_front();
+          }
           data = popFromImuDataQueue();
           if (!data) break;
           data->accel = calib.calib_accel_bias.getCalibrated(data->accel);
@@ -339,6 +424,11 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
         }
       }
       curr_frame->input_images->addTime("imu_preintegrated");
+
+      if (config.vio_zupt_enable && prev_frame && meas) {
+        if (isStill(*prev_frame, *curr_frame)) still_intervals.insert(meas->get_start_t_ns());
+        still_intervals.erase(still_intervals.begin(), still_intervals.lower_bound(frame_states.begin()->first));
+      }
 
       bool success = measure(curr_frame, meas);
       if (!success) {
@@ -356,7 +446,57 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
     finished = true;
   };
 
-  processing_thread = std::make_unique<std::thread>(proc_func);
+  processing_thread = std::make_unique<std::thread>([this, proc_func] {
+    if (config.num_threads <= 0) return proc_func();
+    tbb::task_arena arena(config.num_threads);
+    arena.execute(proc_func);
+  });
+}
+
+template <class Scalar_>
+ImuLinData<Scalar_> SqrtKeypointVioEstimator<Scalar_>::imuLinData() const {
+  ImuLinData<Scalar> ild = {g, gyro_bias_sqrt_weight, accel_bias_sqrt_weight, {}};
+  if (config.vio_zupt_enable) {
+    ild.still_intervals = &still_intervals;
+    ild.still_gyro_noise = calib.gyro_noise_std.norm() / std::sqrt(Scalar(3));
+    ild.still_accel_noise = calib.accel_noise_std.norm() / std::sqrt(Scalar(3));
+  }
+  return ild;
+}
+
+template <class Scalar_>
+bool SqrtKeypointVioEstimator<Scalar_>::isStill(const OpticalFlowResult& prev, const OpticalFlowResult& curr) const {
+  if (zupt_window.size() < 2 ||
+      zupt_window.back().t_ns - zupt_window.front().t_ns < int64_t(0.9 * config.vio_zupt_window_s * 1e9))
+    return false;
+
+  // IMU: bias-corrected rotation rate and accel scatter within a few discrete-time noise sigmas
+  const Vec3 bg = frame_states.at(last_state_t_ns).getState().bias_gyro;
+  Vec3 sum_a = Vec3::Zero(), sum_a2 = Vec3::Zero();
+  Scalar sum_w = 0;
+  for (const auto& s : zupt_window) {
+    sum_w += (s.gyro - bg).norm();
+    sum_a += s.accel;
+    sum_a2 += s.accel.cwiseAbs2();
+  }
+  const Scalar n = zupt_window.size();
+  const Vec3 accel_var = (sum_a2 / n - (sum_a / n).cwiseAbs2()).cwiseMax(Scalar(0));
+  const Scalar mult = config.vio_zupt_noise_mult;
+  if (sum_w / n > mult * calib.dicrete_time_gyro_noise_std().norm()) return false;
+  if (std::sqrt(accel_var.sum()) > mult * calib.dicrete_time_accel_noise_std().norm()) return false;
+
+  // Vision: median feature motion between the frames (no tracked features = no visual evidence of motion)
+  std::vector<Scalar> flow;
+  const auto& kp_prev = prev.keypoints.at(0);
+  for (const auto& [id, kp] : curr.keypoints.at(0)) {
+    auto it = kp_prev.find(id);
+    if (it != kp_prev.end()) flow.push_back((kp.translation() - it->second.translation()).norm());
+  }
+  // No visual evidence (dark, blank wall): constant-velocity motion also looks still to the IMU, so trust only a
+  // device that is already slow
+  if (flow.size() < 10) return frame_states.at(last_state_t_ns).getState().vel_w_i.norm() < Scalar(0.1);
+  std::nth_element(flow.begin(), flow.begin() + flow.size() / 2, flow.end());
+  return flow[flow.size() / 2] < config.vio_zupt_max_flow_px;
 }
 
 template <class Scalar_>
@@ -412,6 +552,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
 
   // save results
   prev_opt_flow_res[opt_flow_meas->t_ns] = opt_flow_meas;
+  if (td_size) {  // the gyro rate is kept, the velocity is refreshed while the frame has a full state
+    const auto& s = frame_states.at(last_state_t_ns).getState();
+    td_twist[last_state_t_ns] << s.T_w_i.so3().inverse() * s.vel_w_i, last_gyro - s.bias_gyro;
+  }
 
   // Make new residual for existing keypoints
   int NUM_CAMS = opt_flow_meas->keypoints.size();
@@ -566,6 +710,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
   }
   opt_flow_meas->input_images->addTime("landmarks_updated");
 
+  if (td_size) updateTdVelocities();
   bool success = optimize_and_marg(opt_flow_meas->input_images, num_points_connected, lost_landmaks);
   if (!success) return false;
 
@@ -585,6 +730,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
     computeProjections(*projections, last_state_t_ns);
   }
 
+  time_offset_ms = double(td_ms);
   if (out_state_queue) {
     PoseVelBiasStateWithLin p = frame_states.at(last_state_t_ns);
 
@@ -605,7 +751,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
       float default_depth = config.optical_flow_matching_default_depth;
       double avg_depth = valid ? num_features / avg_invdepth : default_depth;
 
-      if (opt_flow_depth_guess_queue) opt_flow_depth_guess_queue->push(avg_depth);
+      if (opt_flow_depth_guess_queue) opt_flow_depth_guess_queue->push({last_state_t_ns, avg_depth});
     }
 #ifdef VIT_INTERFACE_IMPLEMENTATION
     if (features_cap) {
@@ -711,7 +857,7 @@ bool SqrtKeypointVioEstimator<Scalar>::show_uimat(UIMAT m) const {
 
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>& num_points_connected,
-                                                    const std::unordered_set<KeypointId>& lost_landmaks) {
+                                                    const std::unordered_set<KeypointId>& all_lost_landmarks) {
   if (!opt_started) return true;
 
   Timer t_total;
@@ -726,6 +872,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
     int64_t last_state_to_marg = it->first;
 
     AbsOrderMap aom;
+    aom.total_size = td_size;  // td is variable 0
 
     // remove all frame_poses that are not kfs
     std::set<int64_t> poses_to_marg;
@@ -763,6 +910,12 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
       aom.total_size += POSE_VEL_BIAS_SIZE;
       aom.items++;
     }
+
+    // A lost landmark can only be marginalized once its host is in the marginalization order; one hosted in a newer
+    // state (possible with vio_max_states > 3) stays in the window until then.
+    std::unordered_set<KeypointId> lost_landmaks;
+    for (const auto& lm_id : all_lost_landmarks)
+      if (aom.abs_order_map.count(lmdb.getLandmark(lm_id).host_kf_id.frame_id)) lost_landmaks.emplace(lm_id);
 
     auto kf_ids_all = kf_ids;
     std::set<int64_t> kfs_to_marg;
@@ -911,8 +1064,9 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
       lqr_options.lb_options.huber_parameter = huber_thresh;
       lqr_options.lb_options.obs_std_dev = obs_std_dev;
       lqr_options.linearization_type = config.vio_linearization_type;
+      if (td_size) lqr_options.lb_options.td_ms = &td_ms;
 
-      ImuLinData<Scalar> ild = {g, gyro_bias_sqrt_weight, accel_bias_sqrt_weight, {}};
+      ImuLinData<Scalar> ild = imuLinData();
 
       for (const auto& kv : imu_meas) {
         int64_t start_t = kv.second.get_start_t_ns();
@@ -967,6 +1121,14 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
           m->abs_b = Q2r_or_b.template cast<double>();
         }
 
+        if (td_size) {  // saved marg data has no td variable: drop it (condition on the current td), poses move up by one
+          const Eigen::Index n = m->abs_H.cols() - 1;
+          m->abs_H = m->abs_H.bottomRightCorner(n, n).eval();
+          m->abs_b = m->abs_b.tail(n).eval();
+          for (auto& [_, idx] : m->aom.abs_order_map) idx.first -= td_size;
+          m->aom.total_size -= td_size;
+        }
+
         assign_cast_map_values(m->frame_poses, frame_poses);
         assign_cast_map_values(m->frame_states, frame_states);
         m->kfs_all = kf_ids_all;
@@ -982,6 +1144,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
     }
 
     std::set<int> idx_to_keep, idx_to_marg;
+    if (td_size) idx_to_keep.emplace(0);  // td stays in the prior
     for (const auto& kv : aom.abs_order_map) {
       if (kv.second.second == POSE_SIZE) {
         int start_idx = kv.second.first;
@@ -1021,10 +1184,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
       lqr_options.lb_options.huber_parameter = huber_thresh;
       lqr_options.lb_options.obs_std_dev = obs_std_dev;
       lqr_options.linearization_type = config.vio_linearization_type;
+      if (td_size) lqr_options.lb_options.td_ms = &td_ms;
 
       nullspace_marg_data.order = marg_data.order;
 
-      ImuLinData<Scalar> ild = {g, gyro_bias_sqrt_weight, accel_bias_sqrt_weight, {}};
+      ImuLinData<Scalar> ild = imuLinData();
 
       for (const auto& kv : imu_meas) {
         int64_t start_t = kv.second.get_start_t_ns();
@@ -1122,6 +1286,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
     }
 
     AbsOrderMap marg_order_new;
+    marg_order_new.total_size = td_size;
 
     for (const auto& kv : frame_poses) {
       marg_order_new.abs_order_map[kv.first] = std::make_pair(marg_order_new.total_size, POSE_SIZE);
@@ -1223,6 +1388,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
     // construct order of states in linear system --> sort by ascending
     // timestamp
     AbsOrderMap aom;
+    aom.total_size = td_size;  // td is variable 0
 
     for (const auto& kv : frame_poses) {
       aom.abs_order_map[kv.first] = std::make_pair(aom.total_size, POSE_SIZE);
@@ -1262,10 +1428,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
     lqr_options.lb_options.huber_parameter = huber_thresh;
     lqr_options.lb_options.obs_std_dev = obs_std_dev;
     lqr_options.linearization_type = config.vio_linearization_type;
+    if (td_size) lqr_options.lb_options.td_ms = &td_ms;
 
     std::unique_ptr<LinearizationBase<Scalar, POSE_SIZE>> lqr;
 
-    ImuLinData<Scalar> ild = {g, gyro_bias_sqrt_weight, accel_bias_sqrt_weight, {}};
+    ImuLinData<Scalar> ild = imuLinData();
     for (const auto& kv : imu_meas) {
       ild.imu_meas[kv.first] = &kv.second;
     }
@@ -1454,6 +1621,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
         {
           // negate pose increment before point update
           inc = -inc;
+          // clamp td here, so the landmark update and the predicted cost drop use the step that is applied
+          if (td_size) inc(0) = std::clamp(td_ms + inc(0), Scalar(-max_td_ms), Scalar(max_td_ms)) - td_ms;
 
           Timer t;
           l_diff = lqr->backSubstitute(inc);
@@ -1476,6 +1645,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
           state.applyInc(inc.template segment<POSE_VEL_BIAS_SIZE>(idx));
         }
 
+        if (td_size) td_ms += inc(0);
+
         // compute stepsize
         Scalar step_norminf = inc.array().abs().maxCoeff();
 
@@ -1494,6 +1665,18 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
               gyro_bias_sqrt_weight.array().square(), accel_bias_sqrt_weight.array().square(), g);
 
           after_update_vision_and_inertial_error += after_update_imu_error + after_bg_error + after_ba_error;
+          // same cost as the ImuBlock still rows, so the step test compares like with like
+          const ImuLinData<Scalar> ild = imuLinData();
+          for (int64_t t : still_intervals) {
+            const auto it = imu_meas.find(t);
+            if (it == imu_meas.end()) continue;
+            const int64_t end_t = t + it->second.get_dt_ns();
+            if (!aom.abs_order_map.count(t) || !aom.abs_order_map.count(end_t)) continue;
+            after_update_vision_and_inertial_error +=
+                Scalar(0.5) * stillResidual(frame_states.at(t).getState(), frame_states.at(end_t).getState(),
+                                            it->second.get_dt_ns() * Scalar(1e-9), ild)
+                                  .squaredNorm();
+          }
 
           stats.add("computerError2", t.reset()).format("ms");
         }
@@ -1628,6 +1811,40 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
   return true;
 }
 
+// One damped Newton step on the camera-rig pitch with the window states held at their optimum. By the envelope theorem
+// this is the gradient of the optimized window cost; at fixed states only the vision cost depends on the extrinsics.
+// curv is the fixed-state curvature, an upper bound on the information about the pitch: steps are conservative and the
+// prior (scaled by curv so it does not depend on the number of tracks) pulls harder than 1 / (1 + prior).
+// The estimate is kept across resets: it describes the rig, not the trajectory.
+template <class Scalar_>
+void SqrtKeypointVioEstimator<Scalar_>::updateCamPitch() {
+  constexpr size_t every_n_frames = 5;
+  constexpr Scalar eps = std::is_same_v<Scalar, float> ? Scalar(1e-3) : Scalar(1e-4);  // rad; float cost sums cancel
+  constexpr Scalar max_step = Scalar(0.01 * M_PI / 180);  // per update
+  constexpr Scalar max_pitch = Scalar(0.5 * M_PI / 180);
+  constexpr Scalar min_info = Scalar(1 / ((0.1 * M_PI / 180) * (0.1 * M_PI / 180)));  // 0.1 deg (1 sigma), fixed states
+  if (frame_count % every_n_frames != 0) return;
+
+  const Vec3 axis = T_i_c_calib[0].so3() * Vec3::UnitX();
+  auto set_pitch = [&](Scalar pitch) {
+    const SE3 R(Sophus::SO3<Scalar>::exp(pitch * axis), Vec3::Zero());
+    for (size_t i = 0; i < calib.T_i_c.size(); i++) calib.T_i_c[i] = R * T_i_c_calib[i];
+  };
+  auto cost_at = [&](Scalar pitch) {
+    set_pitch(pitch);
+    Scalar e = 0;
+    computeError(e);
+    return e;
+  };
+  const Scalar c0 = cost_at(cam_pitch), cp = cost_at(cam_pitch + eps), cm = cost_at(cam_pitch - eps);
+  const Scalar grad = (cp - cm) / (2 * eps), curv = (cp - 2 * c0 + cm) / (eps * eps);
+  const Scalar k = Scalar(config.vio_online_cam_pitch_prior);
+  const Scalar step = -Scalar(config.vio_online_cam_pitch_gain) * (grad + k * curv * cam_pitch) / ((1 + k) * curv);
+  if (curv > min_info && std::isfinite(step))  // too little information (e.g. standstill) or bad config: keep it
+    cam_pitch = std::clamp(cam_pitch + std::clamp(step, -max_step, max_step), -max_pitch, max_pitch);
+  set_pitch(cam_pitch);
+}
+
 template <class Scalar_>
 bool SqrtKeypointVioEstimator<Scalar_>::optimize_and_marg(const OpticalFlowInput::Ptr& input_images,
                                                           const std::map<int64_t, int>& num_points_connected,
@@ -1637,6 +1854,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize_and_marg(const OpticalFlowInput
   success &= optimize();
   if (!success) return false;
   input_images->addTime("optimized");
+
+  if (config.vio_online_cam_pitch && opt_started) updateCamPitch();
 
   success &= marginalize(num_points_connected, lost_landmaks);
   if (!success) return false;
