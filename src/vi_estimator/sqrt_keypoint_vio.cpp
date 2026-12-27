@@ -222,6 +222,7 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
   ltkfs.clear();
   imu_meas.clear();
   zupt_window.clear();
+  zupt_keypoints.clear();
   still_intervals.clear();
   prev_opt_flow_res.clear();
   num_points_kf.clear();
@@ -425,9 +426,17 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
       }
       curr_frame->input_images->addTime("imu_preintegrated");
 
-      if (config.vio_zupt_enable && prev_frame && meas) {
-        if (isStill(*prev_frame, *curr_frame)) still_intervals.insert(meas->get_start_t_ns());
-        still_intervals.erase(still_intervals.begin(), still_intervals.lower_bound(frame_states.begin()->first));
+      if (config.vio_zupt_enable) {
+        // Between two frames slow motion stays below the limit, so compare with the start of the window
+        while (zupt_keypoints.size() > 1 &&
+               curr_frame->t_ns - zupt_keypoints[1].first >= int64_t(config.vio_zupt_window_s * 1e9))
+          zupt_keypoints.pop_front();
+        if (meas && !zupt_keypoints.empty()) {
+          if (isStill(zupt_keypoints.front().second, curr_frame->keypoints.at(0)))
+            still_intervals.insert(meas->get_start_t_ns());
+          still_intervals.erase(still_intervals.begin(), still_intervals.lower_bound(frame_states.begin()->first));
+        }
+        zupt_keypoints.emplace_back(curr_frame->t_ns, curr_frame->keypoints.at(0));
       }
 
       bool success = measure(curr_frame, meas);
@@ -465,7 +474,7 @@ ImuLinData<Scalar_> SqrtKeypointVioEstimator<Scalar_>::imuLinData() const {
 }
 
 template <class Scalar_>
-bool SqrtKeypointVioEstimator<Scalar_>::isStill(const OpticalFlowResult& prev, const OpticalFlowResult& curr) const {
+bool SqrtKeypointVioEstimator<Scalar_>::isStill(const Keypoints& first, const Keypoints& curr) const {
   if (zupt_window.size() < 2 ||
       zupt_window.back().t_ns - zupt_window.front().t_ns < int64_t(0.9 * config.vio_zupt_window_s * 1e9))
     return false;
@@ -485,12 +494,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::isStill(const OpticalFlowResult& prev, c
   if (sum_w / n > mult * calib.dicrete_time_gyro_noise_std().norm()) return false;
   if (std::sqrt(accel_var.sum()) > mult * calib.dicrete_time_accel_noise_std().norm()) return false;
 
-  // Vision: median feature motion between the frames (no tracked features = no visual evidence of motion)
+  // Vision: median feature motion over the window (no tracked features = no visual evidence of motion)
   std::vector<Scalar> flow;
-  const auto& kp_prev = prev.keypoints.at(0);
-  for (const auto& [id, kp] : curr.keypoints.at(0)) {
-    auto it = kp_prev.find(id);
-    if (it != kp_prev.end()) flow.push_back((kp.translation() - it->second.translation()).norm());
+  for (const auto& [id, kp] : curr) {
+    auto it = first.find(id);
+    if (it != first.end()) flow.push_back((kp.translation() - it->second.translation()).norm());
   }
   // No visual evidence (dark, blank wall): constant-velocity motion also looks still to the IMU, so trust only a
   // device that is already slow

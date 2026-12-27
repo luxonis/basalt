@@ -138,6 +138,7 @@ void detectKeypointsMapping(const basalt::Image<const uint16_t>& img_raw, Keypoi
 void detectKeypointsWithCells(const basalt::Image<const uint16_t>& img_raw, KeypointsData& kd,
                               const Eigen::MatrixXi& cells, int PATCH_SIZE, int num_points_cell, int min_threshold,
                               int max_threshold, float safe_radius, const Masks& masks) {
+  min_threshold = std::max(min_threshold, 1);  // halving the threshold never gets below 0
   kd.corners.clear();
   kd.corner_responses.clear();
   kd.corner_angles.clear();

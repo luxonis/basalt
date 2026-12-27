@@ -119,9 +119,9 @@ struct VioConfig {
   // Zero-velocity update: while the IMU and the optical flow say the device is still, constrain consecutive states
   // to zero relative motion and zero velocity.
   bool vio_zupt_enable;
-  double vio_zupt_window_s;     // IMU window the stillness test looks at
+  double vio_zupt_window_s;     // window the stillness test looks at
   double vio_zupt_noise_mult;   // still if gyro and accel scatter < mult * discrete-time noise std (calib)
-  double vio_zupt_max_flow_px;  // and median feature motion between frames below this
+  double vio_zupt_max_flow_px;  // and median feature motion over the window below this
 
   int num_threads;  // TBB threads for the optical flow and the estimator each (0 = process default)
 

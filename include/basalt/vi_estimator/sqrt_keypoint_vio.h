@@ -238,8 +238,9 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
     Vec3 gyro, accel;
   };
   std::deque<ImuSample> zupt_window;  // calibrated samples of the last vio_zupt_window_s
+  std::deque<std::pair<int64_t, Keypoints>> zupt_keypoints;  // left keypoints of the frames of that window
   std::set<int64_t> still_intervals;  // start times of imu_meas intervals detected as still
-  bool isStill(const OpticalFlowResult& prev, const OpticalFlowResult& curr) const;
+  bool isStill(const Keypoints& first, const Keypoints& curr) const;
   ImuLinData<Scalar> imuLinData() const;
 
   const Vec3 g;
